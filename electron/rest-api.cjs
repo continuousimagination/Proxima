@@ -5,6 +5,7 @@ const http = require('http');
 const { URL } = require('url');
 const { initWebSocket, getWSStats } = require('./ws-server.cjs');
 const sessionStore = require('./session-store.cjs');
+const toolBridge = require('./tool-bridge.cjs');
 
 // ─── Config ──────────────────────────────────────────────
 const REST_PORT = parseInt(process.env.PROXIMA_REST_PORT) || 3210;
@@ -331,7 +332,7 @@ function formatChatResponse(result, model) {
 }
 
 // ─── SSE Streaming Response Format ───────────────────────
-function sendSSE(res, result, model) {
+function sendSSE(res, result, model, toolResponse) {
     res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
@@ -346,33 +347,46 @@ function sendSSE(res, result, model) {
     const created = Math.floor(Date.now() / 1000);
     const providerModel = result.model || model;
 
-    // Send the content as a single chunk (Proxima gets the full response at once)
-    const chunk = {
-        id,
-        object: 'chat.completion.chunk',
-        created,
-        model: providerModel,
-        choices: [{
-            index: 0,
-            delta: { role: 'assistant', content: result.text },
-            finish_reason: null
-        }]
-    };
-    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+    // If we have a tool response, stream it with tool_calls in the delta
+    if (toolResponse && toolResponse.choices && toolResponse.choices[0].message.tool_calls) {
+        const msg = toolResponse.choices[0].message;
 
-    // Send the final chunk with finish_reason
-    const doneChunk = {
-        id,
-        object: 'chat.completion.chunk',
-        created,
-        model: providerModel,
-        choices: [{
-            index: 0,
-            delta: {},
-            finish_reason: 'stop'
-        }]
-    };
-    res.write(`data: ${JSON.stringify(doneChunk)}\n\n`);
+        // Send content chunk if there's text
+        if (msg.content) {
+            const contentChunk = {
+                id, object: 'chat.completion.chunk', created, model: providerModel,
+                choices: [{ index: 0, delta: { role: 'assistant', content: msg.content }, finish_reason: null }]
+            };
+            res.write(`data: ${JSON.stringify(contentChunk)}\n\n`);
+        }
+
+        // Send tool_calls chunk
+        const toolChunk = {
+            id, object: 'chat.completion.chunk', created, model: providerModel,
+            choices: [{ index: 0, delta: { role: 'assistant', tool_calls: msg.tool_calls }, finish_reason: null }]
+        };
+        res.write(`data: ${JSON.stringify(toolChunk)}\n\n`);
+
+        // Final chunk
+        const doneChunk = {
+            id, object: 'chat.completion.chunk', created, model: providerModel,
+            choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]
+        };
+        res.write(`data: ${JSON.stringify(doneChunk)}\n\n`);
+    } else {
+        // Normal text response
+        const chunk = {
+            id, object: 'chat.completion.chunk', created, model: providerModel,
+            choices: [{ index: 0, delta: { role: 'assistant', content: result.text }, finish_reason: null }]
+        };
+        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+
+        const doneChunk = {
+            id, object: 'chat.completion.chunk', created, model: providerModel,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
+        };
+        res.write(`data: ${JSON.stringify(doneChunk)}\n\n`);
+    }
 
     // Send [DONE] marker
     res.write('data: [DONE]\n\n');
@@ -1305,7 +1319,12 @@ End with a security score (0-100).`;
         // Session-aware routing when messages array is present
         if (body.messages && Array.isArray(body.messages) && body.messages.length > 0 && resolved.mode === 'single') {
             const provider = resolved.providers[0];
-            const fingerprint = sessionStore.computeFingerprint(body.messages);
+            const requestHasTools = toolBridge.hasTools(body);
+
+            // If request has tools, inject tool instructions into messages
+            const effectiveBody = requestHasTools ? toolBridge.injectToolInstructions(body) : body;
+
+            const fingerprint = sessionStore.computeFingerprint(effectiveBody.messages);
             const existingSession = sessionStore.lookup(fingerprint, provider);
 
             let messageToSend;
@@ -1313,11 +1332,11 @@ End with a security score (0-100).`;
 
             if (existingSession) {
                 // Existing session: send only last user message, no system prompt
-                messageToSend = sessionStore.extractLastUserMessage(body.messages);
+                messageToSend = sessionStore.extractLastUserMessage(effectiveBody.messages);
                 sessionContext = existingSession;
             } else {
                 // New session: prepend system prompt if present
-                messageToSend = sessionStore.composeNewSessionMessage(body.messages);
+                messageToSend = sessionStore.composeNewSessionMessage(effectiveBody.messages);
                 // Pass empty context to signal "start a new conversation" to the engine
                 sessionContext = { __new: true };
             }
@@ -1384,11 +1403,22 @@ End with a security score (0-100).`;
                 const elapsed = Date.now() - start;
                 recordCall(provider, elapsed);
 
-                const sessionResult = { text: responseText, model: provider, responseTimeMs: elapsed };
-                if (body.stream) {
-                    sendSSE(res, sessionResult, provider);
+                // If request had tools, parse response for tool calls
+                if (requestHasTools) {
+                    const toolResponse = toolBridge.formatToolResponse(responseText, provider, elapsed);
+                    if (body.stream) {
+                        // For streaming with tool calls, send as SSE with the tool response
+                        sendSSE(res, { text: responseText, model: provider, responseTimeMs: elapsed }, provider, toolResponse);
+                    } else {
+                        sendJSON(res, 200, toolResponse);
+                    }
                 } else {
-                    sendJSON(res, 200, formatChatResponse(sessionResult, provider));
+                    const sessionResult = { text: responseText, model: provider, responseTimeMs: elapsed };
+                    if (body.stream) {
+                        sendSSE(res, sessionResult, provider);
+                    } else {
+                        sendJSON(res, 200, formatChatResponse(sessionResult, provider));
+                    }
                 }
             } catch (e) {
                 // If error indicates expired conversation (404/410), remove stale mapping
