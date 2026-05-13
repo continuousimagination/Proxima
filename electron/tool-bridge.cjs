@@ -13,19 +13,27 @@
 const TOOL_CALL_INSTRUCTION = `
 ## Tool Calling
 
-You have access to tools. When you need to use a tool, emit ONE OR MORE tool call blocks using this EXACT format:
+You have access to tools. When you need to use a tool, you MUST follow this EXACT protocol:
 
+1. First, write any reasoning or explanation as normal text
+2. Then, on its own line, write exactly: EXECUTING:
+3. Immediately after, emit one or more tool call blocks in this format:
+
+EXECUTING:
 <tool_call>
 {"name": "tool_name", "arguments": {"param1": "value1", "param2": "value2"}}
 </tool_call>
 
 Rules:
+- The word EXECUTING: must appear on its own line immediately before the first <tool_call> block
 - Each <tool_call> block must contain valid JSON with "name" and "arguments" fields
-- You may emit multiple <tool_call> blocks in a single response
-- You may include text before or between tool calls (for reasoning/explanation)
+- You may emit multiple <tool_call> blocks consecutively after EXECUTING:
+- NOTHING may appear after the last </tool_call> — no text, no explanation, no summary
+- If you want to explain what you're doing, put that text BEFORE the EXECUTING: line
 - Do NOT put anything else inside the <tool_call> tags except the JSON object
 - The "arguments" field must match the parameter schema for that tool
-- If you don't need to call a tool, just respond normally without any <tool_call> blocks
+- If you don't need to call a tool, just respond normally without EXECUTING: or <tool_call> blocks
+- When discussing tools hypothetically or showing examples, do NOT use the EXECUTING: prefix
 
 Available tools:
 `;
@@ -88,6 +96,7 @@ function injectToolInstructions(body) {
         // Convert assistant messages with tool_calls into text representation
         if (m.role === 'assistant' && m.tool_calls && Array.isArray(m.tool_calls)) {
             let content = m.content || '';
+            content += '\nEXECUTING:';
             for (const tc of m.tool_calls) {
                 if (tc.function) {
                     content += `\n<tool_call>\n{"name": "${tc.function.name}", "arguments": ${tc.function.arguments}}\n</tool_call>`;
@@ -105,6 +114,10 @@ function injectToolInstructions(body) {
 
 /**
  * Parse <tool_call> blocks from response text.
+ * Only extracts tool calls if:
+ *   1. They are preceded by "EXECUTING:" on its own line
+ *   2. Nothing meaningful appears after the last </tool_call>
+ *
  * Returns { text, toolCalls } where text is the response with tool_call
  * blocks removed, and toolCalls is an array of parsed tool call objects.
  *
@@ -116,11 +129,37 @@ function parseToolCalls(responseText) {
         return { text: responseText || '', toolCalls: null };
     }
 
+    // Check for EXECUTING: preamble followed by tool_call blocks at the end
+    // The pattern: EXECUTING:\n<tool_call>...</tool_call>(\n<tool_call>...</tool_call>)*\s*$
+    const executingIdx = responseText.lastIndexOf('EXECUTING:');
+    if (executingIdx === -1) {
+        // No EXECUTING: preamble — treat entire response as plain text
+        return { text: responseText, toolCalls: null };
+    }
+
+    // Everything after EXECUTING: should be only tool_call blocks and whitespace
+    const afterExecuting = responseText.substring(executingIdx + 'EXECUTING:'.length);
+
+    // Check that nothing meaningful comes after the last </tool_call>
+    const lastCloseTag = afterExecuting.lastIndexOf('</tool_call>');
+    if (lastCloseTag === -1) {
+        // EXECUTING: present but no tool_call blocks — treat as plain text
+        return { text: responseText, toolCalls: null };
+    }
+
+    const afterLastToolCall = afterExecuting.substring(lastCloseTag + '</tool_call>'.length).trim();
+    if (afterLastToolCall.length > 0) {
+        // Text after the last tool call — model is discussing, not invoking
+        console.log('[ToolBridge] Ignoring tool calls: text found after last </tool_call>');
+        return { text: responseText, toolCalls: null };
+    }
+
+    // Parse the tool call blocks
     const toolCallRegex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
     const toolCalls = [];
     let match;
 
-    while ((match = toolCallRegex.exec(responseText)) !== null) {
+    while ((match = toolCallRegex.exec(afterExecuting)) !== null) {
         const jsonStr = match[1].trim();
         try {
             const parsed = JSON.parse(jsonStr);
@@ -142,12 +181,16 @@ function parseToolCalls(responseText) {
         }
     }
 
-    // Remove tool_call blocks from the visible text
-    const cleanText = responseText.replace(/<tool_call>\s*[\s\S]*?\s*<\/tool_call>/g, '').trim();
+    if (toolCalls.length === 0) {
+        return { text: responseText, toolCalls: null };
+    }
+
+    // The visible text is everything before EXECUTING:
+    const cleanText = responseText.substring(0, executingIdx).trim();
 
     return {
         text: cleanText,
-        toolCalls: toolCalls.length > 0 ? toolCalls : null
+        toolCalls: toolCalls
     };
 }
 
