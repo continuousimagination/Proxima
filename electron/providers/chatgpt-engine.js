@@ -255,6 +255,95 @@
         return fullText;
     }
 
+    // ─── Project Management (auto-organize conversations) ───
+
+    var _projectCache = {}; // projectName → gizmo ID
+    var _projectLookupAttempted = {}; // projectName → boolean
+
+    async function _getOrCreateProject(token, projectName) {
+        if (!projectName) return null;
+        if (_projectCache[projectName]) return _projectCache[projectName];
+        if (_projectLookupAttempted[projectName]) return null;
+
+        try {
+            // List existing projects to find the named one
+            var listRes = await fetch('/backend-api/gizmos/mine?limit=100&gizmo_type=project', {
+                credentials: 'include',
+                headers: { 'Authorization': 'Bearer ' + token }
+            });
+
+            if (listRes.ok) {
+                var data = await listRes.json();
+                var items = data.items || data.list || [];
+                for (var i = 0; i < items.length; i++) {
+                    var g = items[i].gizmo || items[i];
+                    if (g.display && g.display.name === projectName) {
+                        _projectCache[projectName] = g.id;
+                        console.log('[Proxima ChatGPT] Found project "' + projectName + '":', g.id);
+                        return g.id;
+                    }
+                }
+            }
+
+            // Not found — create it
+            var createRes = await fetch('/backend-api/gizmos/snorlax/upsert', {
+                method: 'POST',
+                credentials: 'include',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + token
+                },
+                body: JSON.stringify({
+                    instructions: '',
+                    display: { name: projectName, description: 'Auto-organized by Proxima gateway', prompt_starters: [] },
+                    tools: [],
+                    memory_scope: 'unset',
+                    files: [],
+                    training_disabled: false,
+                    sharing: [{ type: 'private', capabilities: { can_read: true, can_view_config: false, can_write: false, can_delete: false, can_export: false, can_share: false } }]
+                })
+            });
+
+            if (createRes.ok) {
+                var createData = await createRes.json();
+                var id = createData.resource && createData.resource.gizmo && createData.resource.gizmo.id;
+                if (id) {
+                    _projectCache[projectName] = id;
+                    console.log('[Proxima ChatGPT] Created project "' + projectName + '":', id);
+                    return id;
+                }
+            }
+        } catch (e) {
+            console.warn('[Proxima ChatGPT] Project management failed:', e.message);
+        }
+
+        _projectLookupAttempted[projectName] = true;
+        return null;
+    }
+
+    async function _moveToProject(conversationId, token, projectName) {
+        if (!projectName) return;
+        var projectId = await _getOrCreateProject(token, projectName);
+        if (!projectId || !conversationId) return;
+
+        try {
+            var res = await fetch('/backend-api/conversation/' + conversationId, {
+                method: 'PATCH',
+                credentials: 'include',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + token
+                },
+                body: JSON.stringify({ gizmo_id: projectId })
+            });
+            if (res.ok) {
+                console.log('[Proxima ChatGPT] Moved conversation to "' + projectName + '":', conversationId);
+            }
+        } catch (e) {
+            console.warn('[Proxima ChatGPT] Failed to move conversation:', e.message);
+        }
+    }
+
     // ─── Send Message ───────────────────────────────
 
     async function send(message, context) {
@@ -263,6 +352,7 @@
         var isNewSession = context && context.__new;
         var activeConversationId = isNewSession ? null : ((context && context.conversationId) || _conversationId);
         var activeParentMessageId = isNewSession ? null : ((context && context.parentMessageId) || _parentMessageId);
+        var projectName = (context && context.proxima_project) || null;
 
         var token = await _getToken();
 
@@ -348,6 +438,10 @@
             }
             var result = await _parseSSEStream(res);
             clearTimeout(retryTimeoutId);
+            // Move new conversation to project (fire-and-forget)
+            if (!activeConversationId && _conversationId) {
+                _moveToProject(_conversationId, newToken, projectName).catch(function() {});
+            }
             return { text: result, context: { conversationId: _conversationId, parentMessageId: _parentMessageId } };
         }
 
@@ -366,6 +460,10 @@
 
         var result = await _parseSSEStream(res);
         clearTimeout(timeoutId);
+        // Move new conversation to project (fire-and-forget)
+        if (!activeConversationId && _conversationId) {
+            _moveToProject(_conversationId, token, projectName).catch(function() {});
+        }
         return { text: result, context: { conversationId: _conversationId, parentMessageId: _parentMessageId } };
     }
 

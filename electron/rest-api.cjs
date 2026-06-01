@@ -1240,8 +1240,11 @@ End with a security score (0-100).`;
             } else {
                 // New session: prepend system prompt if present
                 messageToSend = sessionStore.composeNewSessionMessage(body.messages);
-                // Pass empty context to signal "start a new conversation" to the engine
+                // Pass context to signal "start a new conversation" + project name for organization
                 sessionContext = { __new: true };
+                if (body.proxima_project) {
+                    sessionContext.proxima_project = body.proxima_project;
+                }
             }
 
             if (!messageToSend) return sendError(res, 400, 'No message provided. Use "messages" array or "message" field.');
