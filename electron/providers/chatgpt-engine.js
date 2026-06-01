@@ -255,6 +255,92 @@
         return fullText;
     }
 
+    // ─── Project Management (auto-organize conversations) ───
+
+    var _projectId = null; // Cached "Proxima" project gizmo ID
+    var _projectLookupDone = false;
+    var PROJECT_NAME = 'Proxima';
+
+    async function _getOrCreateProject(token) {
+        if (_projectId) return _projectId;
+        if (_projectLookupDone) return null; // Already tried, failed
+
+        try {
+            // List existing projects to find "Proxima"
+            var listRes = await fetch('/backend-api/gizmos/mine?limit=100&gizmo_type=project', {
+                credentials: 'include',
+                headers: { 'Authorization': 'Bearer ' + token }
+            });
+
+            if (listRes.ok) {
+                var data = await listRes.json();
+                var items = data.items || data.list || [];
+                for (var i = 0; i < items.length; i++) {
+                    var g = items[i].gizmo || items[i];
+                    if (g.display && g.display.name === PROJECT_NAME) {
+                        _projectId = g.id;
+                        console.log('[Proxima ChatGPT] Found project "' + PROJECT_NAME + '":', _projectId);
+                        return _projectId;
+                    }
+                }
+            }
+
+            // Not found — create it
+            var createRes = await fetch('/backend-api/gizmos/snorlax/upsert', {
+                method: 'POST',
+                credentials: 'include',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + token
+                },
+                body: JSON.stringify({
+                    instructions: '',
+                    display: { name: PROJECT_NAME, description: 'Auto-organized by Proxima gateway', prompt_starters: [] },
+                    tools: [],
+                    memory_scope: 'unset',
+                    files: [],
+                    training_disabled: false,
+                    sharing: [{ type: 'private', capabilities: { can_read: true, can_view_config: false, can_write: false, can_delete: false, can_export: false, can_share: false } }]
+                })
+            });
+
+            if (createRes.ok) {
+                var createData = await createRes.json();
+                _projectId = createData.resource && createData.resource.gizmo && createData.resource.gizmo.id;
+                if (_projectId) {
+                    console.log('[Proxima ChatGPT] Created project "' + PROJECT_NAME + '":', _projectId);
+                }
+            }
+        } catch (e) {
+            console.warn('[Proxima ChatGPT] Project management failed:', e.message);
+        }
+
+        _projectLookupDone = true;
+        return _projectId;
+    }
+
+    async function _moveToProject(conversationId, token) {
+        var projectId = await _getOrCreateProject(token);
+        if (!projectId || !conversationId) return;
+
+        try {
+            var res = await fetch('/backend-api/conversation/' + conversationId, {
+                method: 'PATCH',
+                credentials: 'include',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + token
+                },
+                body: JSON.stringify({ gizmo_id: projectId })
+            });
+            if (res.ok) {
+                console.log('[Proxima ChatGPT] Moved conversation to "' + PROJECT_NAME + '":', conversationId);
+            }
+        } catch (e) {
+            console.warn('[Proxima ChatGPT] Failed to move conversation:', e.message);
+        }
+    }
+
     // ─── Send Message ───────────────────────────────
 
     async function send(message, context) {
@@ -348,6 +434,10 @@
             }
             var result = await _parseSSEStream(res);
             clearTimeout(retryTimeoutId);
+            // Move new conversation to project (fire-and-forget)
+            if (!activeConversationId && _conversationId) {
+                _moveToProject(_conversationId, newToken).catch(function() {});
+            }
             return { text: result, context: { conversationId: _conversationId, parentMessageId: _parentMessageId } };
         }
 
@@ -366,6 +456,10 @@
 
         var result = await _parseSSEStream(res);
         clearTimeout(timeoutId);
+        // Move new conversation to project (fire-and-forget)
+        if (!activeConversationId && _conversationId) {
+            _moveToProject(_conversationId, token).catch(function() {});
+        }
         return { text: result, context: { conversationId: _conversationId, parentMessageId: _parentMessageId } };
     }
 

@@ -2,10 +2,27 @@
 // POST /v1/chat/completions  { "model": "claude", "messages": [...] }
 
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { URL } = require('url');
 const { initWebSocket, getWSStats } = require('./ws-server.cjs');
 const sessionStore = require('./session-store.cjs');
 const toolBridge = require('./tool-bridge.cjs');
+
+// ─── Request Logger (debug) ──────────────────────────────
+const REQUEST_LOG = path.join(__dirname, '..', 'request-log.jsonl');
+function logRequest(req, body) {
+    try {
+        const entry = {
+            timestamp: new Date().toISOString(),
+            method: req.method,
+            url: req.url,
+            headers: req.headers,
+            body: body
+        };
+        fs.appendFileSync(REQUEST_LOG, JSON.stringify(entry) + '\n');
+    } catch (e) { /* ignore logging errors */ }
+}
 
 // ─── Config ──────────────────────────────────────────────
 const REST_PORT = parseInt(process.env.PROXIMA_REST_PORT) || 3210;
@@ -1640,6 +1657,9 @@ function startRestAPI() {
         const url = new URL(req.url, `http://localhost:${REST_PORT}`);
         try {
             const body = req.method === 'POST' ? await parseBody(req) : {};
+            if (req.method === 'POST' && url.pathname.includes('/chat/completions')) {
+                logRequest(req, body);
+            }
             await handleRoute(req.method, url.pathname, body, res);
         } catch (err) {
             console.error('[API] Error:', err.message);
