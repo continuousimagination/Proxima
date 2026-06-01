@@ -257,16 +257,16 @@
 
     // ─── Project Management (auto-organize conversations) ───
 
-    var _projectId = null; // Cached "Proxima" project gizmo ID
-    var _projectLookupDone = false;
-    var PROJECT_NAME = 'Proxima';
+    var _projectCache = {}; // projectName → gizmo ID
+    var _projectLookupAttempted = {}; // projectName → boolean
 
-    async function _getOrCreateProject(token) {
-        if (_projectId) return _projectId;
-        if (_projectLookupDone) return null; // Already tried, failed
+    async function _getOrCreateProject(token, projectName) {
+        if (!projectName) return null;
+        if (_projectCache[projectName]) return _projectCache[projectName];
+        if (_projectLookupAttempted[projectName]) return null;
 
         try {
-            // List existing projects to find "Proxima"
+            // List existing projects to find the named one
             var listRes = await fetch('/backend-api/gizmos/mine?limit=100&gizmo_type=project', {
                 credentials: 'include',
                 headers: { 'Authorization': 'Bearer ' + token }
@@ -277,10 +277,10 @@
                 var items = data.items || data.list || [];
                 for (var i = 0; i < items.length; i++) {
                     var g = items[i].gizmo || items[i];
-                    if (g.display && g.display.name === PROJECT_NAME) {
-                        _projectId = g.id;
-                        console.log('[Proxima ChatGPT] Found project "' + PROJECT_NAME + '":', _projectId);
-                        return _projectId;
+                    if (g.display && g.display.name === projectName) {
+                        _projectCache[projectName] = g.id;
+                        console.log('[Proxima ChatGPT] Found project "' + projectName + '":', g.id);
+                        return g.id;
                     }
                 }
             }
@@ -295,7 +295,7 @@
                 },
                 body: JSON.stringify({
                     instructions: '',
-                    display: { name: PROJECT_NAME, description: 'Auto-organized by Proxima gateway', prompt_starters: [] },
+                    display: { name: projectName, description: 'Auto-organized by Proxima gateway', prompt_starters: [] },
                     tools: [],
                     memory_scope: 'unset',
                     files: [],
@@ -306,21 +306,24 @@
 
             if (createRes.ok) {
                 var createData = await createRes.json();
-                _projectId = createData.resource && createData.resource.gizmo && createData.resource.gizmo.id;
-                if (_projectId) {
-                    console.log('[Proxima ChatGPT] Created project "' + PROJECT_NAME + '":', _projectId);
+                var id = createData.resource && createData.resource.gizmo && createData.resource.gizmo.id;
+                if (id) {
+                    _projectCache[projectName] = id;
+                    console.log('[Proxima ChatGPT] Created project "' + projectName + '":', id);
+                    return id;
                 }
             }
         } catch (e) {
             console.warn('[Proxima ChatGPT] Project management failed:', e.message);
         }
 
-        _projectLookupDone = true;
-        return _projectId;
+        _projectLookupAttempted[projectName] = true;
+        return null;
     }
 
-    async function _moveToProject(conversationId, token) {
-        var projectId = await _getOrCreateProject(token);
+    async function _moveToProject(conversationId, token, projectName) {
+        if (!projectName) return;
+        var projectId = await _getOrCreateProject(token, projectName);
         if (!projectId || !conversationId) return;
 
         try {
@@ -334,7 +337,7 @@
                 body: JSON.stringify({ gizmo_id: projectId })
             });
             if (res.ok) {
-                console.log('[Proxima ChatGPT] Moved conversation to "' + PROJECT_NAME + '":', conversationId);
+                console.log('[Proxima ChatGPT] Moved conversation to "' + projectName + '":', conversationId);
             }
         } catch (e) {
             console.warn('[Proxima ChatGPT] Failed to move conversation:', e.message);
@@ -349,6 +352,7 @@
         var isNewSession = context && context.__new;
         var activeConversationId = isNewSession ? null : ((context && context.conversationId) || _conversationId);
         var activeParentMessageId = isNewSession ? null : ((context && context.parentMessageId) || _parentMessageId);
+        var projectName = (context && context.proxima_project) || null;
 
         var token = await _getToken();
 
@@ -436,7 +440,7 @@
             clearTimeout(retryTimeoutId);
             // Move new conversation to project (fire-and-forget)
             if (!activeConversationId && _conversationId) {
-                _moveToProject(_conversationId, newToken).catch(function() {});
+                _moveToProject(_conversationId, newToken, projectName).catch(function() {});
             }
             return { text: result, context: { conversationId: _conversationId, parentMessageId: _parentMessageId } };
         }
@@ -458,7 +462,7 @@
         clearTimeout(timeoutId);
         // Move new conversation to project (fire-and-forget)
         if (!activeConversationId && _conversationId) {
-            _moveToProject(_conversationId, token).catch(function() {});
+            _moveToProject(_conversationId, token, projectName).catch(function() {});
         }
         return { text: result, context: { conversationId: _conversationId, parentMessageId: _parentMessageId } };
     }
